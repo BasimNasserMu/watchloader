@@ -32,6 +32,13 @@ fn e<E: std::fmt::Display + std::fmt::Debug>(ctx: &'static str) -> impl FnOnce(E
     move |err| format!("{ctx}: {err} [{err:?}]")
 }
 
+const RESET_HINT: &str = "    lockdownd accepted TCP, then dropped it on the first request: it is not taking\n\
+    network connections. Usually: Wi-Fi connections are off for this pairing (re-enable\n\
+    them from a computer, e.g. `idevicepair` + `ideviceinfo -q com.apple.mobile.wireless_lockdown`,\n\
+    or regenerate phone.plist with Wi-Fi enabled), the pairing was reset (iOS update, \"Reset\n\
+    Location & Privacy\", Trust prompt answered on another computer), or the iPhone has not\n\
+    been unlocked since it restarted. Also check that LocalDevVPN is the only VPN connected.\n";
+
 /// Step-by-step connectivity check against one address. Never fails; returns a report.
 async fn diagnose_one(ip: &str, phone_pairing: &str) -> String {
     use std::time::Duration;
@@ -55,13 +62,21 @@ async fn diagnose_one(ip: &str, phone_pairing: &str) -> String {
         Err(_) => return r + "  1 TCP :62078            FAIL timeout (5s)\n",
     };
 
-    // 2. unauthenticated query
-    let mut ld = LockdownClient::new(Idevice::new(Box::new(stream), "watchloader"));
-    match tokio::time::timeout(Duration::from_secs(5), ld.get_value(Some("DeviceName"), None)).await {
-        Ok(Ok(v)) => r += &format!("  2 lockdown query        OK ({})\n", v.as_string().unwrap_or("?")),
-        Ok(Err(err)) => return r + &format!("  2 lockdown query        FAIL {err:?}\n"),
+    // 2. QueryType: the one request lockdownd answers for anyone. A reset here means the
+    // phone's lockdownd refuses network clients altogether, before any pairing is checked.
+    let mut dev = Idevice::new(Box::new(stream), "watchloader");
+    match tokio::time::timeout(Duration::from_secs(5), dev.get_type()).await {
+        Ok(Ok(t)) => r += &format!("  2 lockdown query        OK ({t})\n"),
+        Ok(Err(err)) => {
+            r += &format!("  2 lockdown query        FAIL {err:?}\n");
+            if matches!(&err, IdeviceError::Socket(io) if io.kind() == std::io::ErrorKind::ConnectionReset) {
+                r += RESET_HINT;
+            }
+            return r;
+        }
         Err(_) => return r + "  2 lockdown query        FAIL timeout\n",
     }
+    let mut ld = LockdownClient::new(dev);
 
     // 3. TLS session with the pairing record
     let legacy = match tokio::time::timeout(Duration::from_secs(8), ld.start_session(&pf)).await {
